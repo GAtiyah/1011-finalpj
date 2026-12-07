@@ -8,13 +8,29 @@ The experiment uses frozen `Qwen/Qwen2.5-1.5B-Instruct` and the English `main` c
 
 The project uses a separate directory on Ceph. The `repo/` directory holds this checkout. Slurm compute nodes download Hugging Face artifacts into the sibling `cache/` directory and write logs and experiment outputs under `results/`.
 
+### Verify the snapshots and draw the samples
+
+After uploading the code, submit the following from the Rusty login node. This example uses the `ccn` account and the `genx` CPU partition. The job uses the project virtual environment created during the snapshot download. On its first run, pip needs network access to install the dependencies in `requirements.txt`. The model and dataset are loaded from the pinned Ceph snapshots with Hugging Face offline mode enabled.
+
+```bash
+export HW_ROOT=/mnt/ceph/users/jlei1/1011-finalpj
+sbatch --account=ccn --partition=genx --output="$HW_ROOT/results/%j.log" \
+  "$HW_ROOT/repo/cluster/run.sbatch" prepare
+```
+
+The job checks both Parquet splits and the two Qwen EOS IDs, then runs one CPU forward pass on the first sampled training question. A successful job writes three files under `results/<job-id>/`.
+
+- `splits.json` records the dataset revision and the sampled questions in draw order. A question is identified by its split and zero-based Parquet row index. The pilot and formal samples use separate random streams derived from seed 1011. The 200 randomly ordered test questions cycle through folds 1 to 5, giving 40 questions per fold.
+- `environment.json` records snapshot paths, software versions, the rendered training prompt and its input IDs, and the SHA-256 digest of the split manifest.
+- `packages.txt` records the installed Python packages.
+
 ## Planned files
 
 | File | Responsibility |
 | --- | --- |
 | `study.yaml` | Model and dataset revisions, sampling settings, seeds, and analysis thresholds for the pilot and formal runs. |
 | `requirements.txt` | Python dependencies for the Rusty environment. |
-| `src/prepare.py` | Cache the model and dataset, record the environment, and save sampled question IDs and question-level folds to `splits.json`. |
+| `src/prepare.py` | Verify cached snapshots, record the environment, and save sampled question IDs and question-level folds to `splits.json`. |
 | `src/traces.py` | Generate greedy reference answers, select eligible positions, and save candidate probabilities, distances, and token-pair categories to `traces.jsonl` and `sites.parquet`. |
 | `src/rollouts.py` | Force a candidate at the saved prefix, sample continuations, record each row’s first EOS or truncation in `rollouts.jsonl`, and skip completed batches on restart. |
 | `src/answers.py` | Locate the reference answer boundary and parse the final rollout answer using shared marker and numeric normalization rules. |

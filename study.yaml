@@ -11,3 +11,11 @@ dataset:
   data_files:
     train: main/train-00000-of-00001.parquet
     test: main/test-00000-of-00001.parquet
+
+sampling:
+  seed: 1011
+  pilot_questions: 20
+  formal_questions: 200
+  folds: 5
+
+prompt_instruction: "Show brief calculations. End your response with a separate line in the format #### <number>."
