@@ -20,6 +20,28 @@ from src.answers import NUMBER, parse_answer
 from src.rollouts import sample_ab, stopped_row
 
 
+CONTEXT_LAYER = 14  # hidden_states[0] contains embeddings.
+
+
+def context_states_ab(model, site):
+    ids = [site["prefix_ids"] + [c["id"]] for c in site["candidates"][:2]]
+    pair = torch.tensor(ids, device=model.device)
+    output = model.model(pair, use_cache=False, output_hidden_states=True)
+    return output.hidden_states[CONTEXT_LAYER][:, -1, :]
+
+
+def context_distance_ab(model, site):
+    a, b = context_states_ab(model, site).float().unbind()
+    return (1 - F.cosine_similarity(a, b, dim=0)).item()
+
+
+def render_question(tokenizer, question, instruction):
+    messages = [{"role": "user", "content": question + "\n\n" + instruction}]
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+    return prompt, ids
+
+
 def reasoning_length(tokenizer, ids, text, boundary):
     # Use the original tokenization even if a token straddles the marker.
     reasoning = text[:boundary]
@@ -97,7 +119,7 @@ def token_category(text):
 
 
 class TraceGenerator:
-    def __init__(self, config, prepared):
+    def __init__(self, config, prepared, *, prepared_instruction=None):
         manifest_bytes = (prepared / "splits.json").read_bytes()
         self.manifest = json.loads(manifest_bytes)
         env = json.loads((prepared / "environment.json").read_text())
@@ -105,6 +127,7 @@ class TraceGenerator:
         if self.sha != env["splits_sha256"] or env["model"] != config["model"] or env["dataset"] != config["dataset"]:
             raise ValueError("The manifest or snapshots differ from the preparation job")
         self.config = config
+        self.prepared_instruction = prepared_instruction or config["prompt_instruction"]
         self.first_prompt_ids = env["smoke_test"]["input_ids"]
         dataset = config["dataset"]
         path = Path(dataset["snapshot_path"]) / dataset["data_files"]["train"]
@@ -130,12 +153,16 @@ class TraceGenerator:
         gold = parse_answer(example["answer"])["answer"]
         if gold is None:
             raise ValueError("Could not parse the GSM8K gold number")
-        content = example["question"] + "\n\n" + self.config["prompt_instruction"]
-        messages = [{"role": "user", "content": content}]
-        prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
-        if order == 1 and ids != self.first_prompt_ids:
-            raise ValueError("GPU prompt IDs differ from the CPU preparation job")
+        instruction = self.config["prompt_instruction"]
+        prompt, ids = render_question(self.tokenizer, example["question"], instruction)
+        if order == 1:
+            original_ids = ids
+            if instruction != self.prepared_instruction:
+                _, original_ids = render_question(self.tokenizer, example["question"], self.prepared_instruction)
+            if original_ids != self.first_prompt_ids:
+                raise ValueError("Original prompt IDs differ from the CPU preparation job")
+            if self.tokenizer.encode(prompt, add_special_tokens=False) != ids:
+                raise ValueError("Rendered experimental prompt does not reproduce the model input IDs")
         reference, steps = reference_trace(self.model, self.tokenizer, ids, self.greedy)
         settings = self.config["sampling"]
         rng = random.Random(f"{settings['seed']}:train:{row['row_index']}:{stage}-site")
@@ -172,6 +199,8 @@ class TraceGenerator:
             "pair_category": a["category"] if a["category"] == b["category"] else "mixed",
             "c_eligible": c["id"] in self.allowed and c["probability"] >= self.config["sampling"]["min_candidate_probability"],
         })
+        if self.config.get("use_d_ctx", False):
+            site["distance_ctx_ab"] = context_distance_ab(self.model, site)
 
     @torch.inference_mode()
     def rollouts(self, trace, site):

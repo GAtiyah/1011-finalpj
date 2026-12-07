@@ -14,10 +14,9 @@ from time import perf_counter
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-import torch.nn.functional as F
 import yaml
 
-from src.traces import TraceGenerator
+from src.traces import CONTEXT_LAYER, TraceGenerator, context_distance_ab, context_states_ab
 
 
 def save_json(path, data):
@@ -37,28 +36,21 @@ def checkpoint(path, build):
 
 @torch.inference_mode()
 def benchmark_context(model, site):
-    block = 14
+    block = CONTEXT_LAYER
     layers = model.model.layers
     result = {"layer_one_based": block, "block_index": block - 1,
               "hidden_states_index": block, "prefix_tokens": len(site["prefix_ids"])}
     if len(layers) <= block:
         return dict(result, verified=False, reason="Layer 14 could not be checked as an intermediate layer")
-    pair = torch.tensor(
-        [site["prefix_ids"] + [c["id"]] for c in site["candidates"][:2]], device=model.device
-    )
     captured = []
 
     def observe(module, inputs, output):
         tensor = output[0] if isinstance(output, tuple) else output
         captured.append(tensor[:, -1, :].clone())
 
-    def extract():
-        state = model.model(pair, use_cache=False, output_hidden_states=True).hidden_states[block]
-        return state[:, -1, :]
-
     hook = layers[block - 1].register_forward_hook(observe)
     try:
-        states = extract()
+        states = context_states_ab(model, site)
     finally:
         hook.remove()
     if len(captured) != 1 or not torch.equal(captured[0], states) or not torch.isfinite(states).all():
@@ -69,8 +61,7 @@ def benchmark_context(model, site):
     for _ in range(5):
         torch.cuda.synchronize()
         start = perf_counter()
-        a, b = extract().float().unbind()
-        distance = (1 - F.cosine_similarity(a, b, dim=0)).item()
+        distance = context_distance_ab(model, site)
         torch.cuda.synchronize()
         times.append(perf_counter() - start)
     return dict(result, verified=True, probe_distance=distance, seconds=times,
@@ -159,8 +150,43 @@ def write_jsonl(path, records):
     temporary.replace(path)
 
 
-def run_pilot(config, prepared, directory):
-    generator = TraceGenerator(config, prepared)
+def compare_prompt_quality(original, retest):
+    ids = [q["row_index"] for q in original["by_question"]]
+    if ids != [q["row_index"] for q in retest["by_question"]] or len(ids) != len(set(ids)):
+        raise ValueError("Prompt pilots must use the same questions in the same order")
+
+    def counts(summary):
+        n = summary["questions"]
+        return {
+            "reference_boundaries": (n - summary["reference_answer_sources"].get("missing", 0), n),
+            "questions_with_sites": (summary["questions_with_sites"], n),
+            "valid_rollouts": (summary["valid_eos_numeric"], summary["rollouts"]),
+            "truncated_rollouts": (summary["truncated"], summary["rollouts"]),
+        }
+
+    before, after = counts(original), counts(retest)
+    result = {}
+    for metric, old in before.items():
+        new = after[metric]
+        delta = 100 * (new[0] / new[1] - old[0] / old[1]) if old[1] and new[1] else None
+        result[metric] = {"original": old, "retest": new, "delta_percentage_points": delta}
+    return result
+
+
+def run_pilot(config, prepared, directory, baseline_dir=None):
+    prepared_instruction = config["prompt_instruction"]
+    if baseline_dir is not None:
+        if baseline_dir.resolve() == directory.resolve():
+            raise ValueError("The retest needs a different output directory from the original pilot")
+        original_protocol = json.loads((baseline_dir / "pilot_protocol.json").read_text())
+        original_summary = json.loads((baseline_dir / "pilot_summary.json").read_text())
+        for key in ("dataset", "model", "sampling", "decoding", "prompt_instruction"):
+            if original_protocol["config"][key] != config[key]:
+                raise ValueError(f"Original pilot differs from study.yaml in {key}")
+        config = dict(config, prompt_instruction=config["prompt_retest_instruction"])
+        if config["prompt_instruction"] == prepared_instruction:
+            raise ValueError("The retest instruction is identical to the original instruction")
+    generator = TraceGenerator(config, prepared, prepared_instruction=prepared_instruction)
     pilot = generator.manifest["pilot"]
     if len(pilot) != config["sampling"]["pilot_questions"]:
         raise ValueError("The pilot size in the configuration and saved split disagree")
@@ -174,6 +200,16 @@ def run_pilot(config, prepared, directory):
             for name in ("answers.py", "traces.py", "rollouts.py", "pilot.py")
         },
     }
+    if baseline_dir is not None:
+        for key in ("splits_sha256", "gpu", "dtype", "packages", "generation"):
+            if original_protocol[key] != json.loads(json.dumps(protocol[key])):
+                raise ValueError(f"Prompt comparison has inconsistent {key}")
+        for name in ("answers.py", "rollouts.py"):
+            if original_protocol["code_sha256"][name] != protocol["code_sha256"][name]:
+                raise ValueError(f"Prompt comparison has inconsistent {name}")
+        if [q["row_index"] for q in original_summary["by_question"]] != [q["row_index"] for q in pilot]:
+            raise ValueError("Original pilot summary differs from the preparation manifest")
+        protocol["original_pilot"] = str(baseline_dir.resolve())
     saved = checkpoint(directory / "pilot_protocol.json", lambda: protocol)
     if saved != json.loads(json.dumps(protocol)):
         raise ValueError("The saved pilot used a different protocol. Use a new output directory.")
@@ -222,10 +258,19 @@ def run_pilot(config, prepared, directory):
     pq.write_table(site_table, tmp)
     tmp.replace(directory / "sites.parquet")
     summary = quality_summary(traces, batches)
+    summary["use_d_ctx"] = config.get("use_d_ctx", False)
+    summary["sites_with_d_ctx"] = sum(site.get("distance_ctx_ab") is not None for site in site_rows)
+    if baseline_dir is not None:
+        comparison = compare_prompt_quality(original_summary, summary)
+        save_json(directory / "prompt_comparison.json", comparison)
     save_json(directory / "pilot_summary.json", summary)
     print(json.dumps({k: v for k, v in summary.items() if k != "by_question"}, indent=2))
     if probe:
         print("Layer 14 benchmark:", json.dumps(probe))
+    if baseline_dir is not None:
+        print("Prompt comparison (numerator, denominator):")
+        for name, values in comparison.items():
+            print(f"  {name}: {values['original']} -> {values['retest']}")
     print(f"Summary and context benchmark saved to {directory}")
 
 
@@ -233,6 +278,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared", type=Path, required=True)
     parser.add_argument("--resume-dir", type=Path, help="Reuse a previous pilot's completed batches")
+    parser.add_argument("--compare-prompt-to", type=Path, metavar="ORIGINAL_PILOT_DIR",
+                        help="Run the stronger format instruction against the original pilot")
     args = parser.parse_args()
     directory = args.resume_dir or Path(os.environ["RUN_DIR"])
     if args.resume_dir and not (directory / "pilot_protocol.json").is_file():
@@ -240,7 +287,8 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".pilot.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_pilot(yaml.safe_load(Path("study.yaml").read_text()), args.prepared, directory)
+        run_pilot(yaml.safe_load(Path("study.yaml").read_text()), args.prepared, directory,
+                  args.compare_prompt_to)
 
 
 if __name__ == "__main__":

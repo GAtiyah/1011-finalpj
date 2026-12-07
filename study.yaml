@@ -40,3 +40,9 @@ decoding:
     top_k: 0
 
 prompt_instruction: "Show brief calculations. End your response with a separate line in the format #### <number>."
+prompt_retest_instruction: >-
+  Show brief calculations. Then start a new line. On that final line, write exactly
+  four hash signs, one space, and your numeric answer: #### <number>.
+  Omit units, currency symbols, and sentence-ending punctuation on that line.
+  End your response there.
+use_d_ctx: true

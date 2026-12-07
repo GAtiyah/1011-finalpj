@@ -9,9 +9,9 @@ import torch
 
 from src.answers import parse_answer
 from src.analysis import fork_influence, split_half
-from src.pilot import checkpoint, quality_summary
+from src.pilot import checkpoint, compare_prompt_quality, quality_summary
 from src.rollouts import sample_ab, stopped_row
-from src.traces import reasoning_length, select_sites, token_category
+from src.traces import TraceGenerator, context_distance_ab, reasoning_length, select_sites, token_category
 
 
 class AnswerTests(unittest.TestCase):
@@ -86,6 +86,54 @@ class GenerationTests(unittest.TestCase):
 
 
 class PilotTests(unittest.TestCase):
+    def test_prompt_comparison_with_different_coverage(self):
+        original = {"questions": 2, "by_question": [{"row_index": 10}, {"row_index": 11}],
+                    "reference_answer_sources": {"####": 1, "missing": 1}, "questions_with_sites": 1,
+                    "valid_eos_numeric": 12, "rollouts": 16, "truncated": 1}
+        retest = dict(original, reference_answer_sources={"####": 2}, valid_eos_numeric=28, rollouts=32)
+        result = compare_prompt_quality(original, retest)
+        self.assertEqual(result["reference_boundaries"]["retest"], (2, 2))
+        self.assertEqual(result["questions_with_sites"]["retest"], (1, 2))
+        self.assertEqual(result["valid_rollouts"]["delta_percentage_points"], 12.5)
+        with self.assertRaisesRegex(ValueError, "same questions"):
+            compare_prompt_quality(original, dict(retest, by_question=list(reversed(retest["by_question"]))))
+
+    def test_context_distance_uses_last_token_in_layer_14(self):
+        def backbone(pair, **kwargs):
+            self.assertEqual(pair.tolist(), [[10, 20, 4], [10, 20, 9]])
+            hidden = torch.ones((2, 3, 2))
+            target = hidden.clone()
+            target[0, -1] = torch.tensor([1, 0])
+            target[1, -1] = torch.tensor([0, 1])
+            return SimpleNamespace(hidden_states=[hidden] * 14 + [target, hidden])
+        model = SimpleNamespace(device="cpu", model=backbone)
+        site = {"prefix_ids": [10, 20], "candidates": [{"id": 4}, {"id": 9}, {"id": 15}]}
+        self.assertEqual(context_distance_ab(model, site), 1.0)
+
+    def test_retest_checks_baseline_ids_and_generates_with_new_prompt(self):
+        generator = TraceGenerator.__new__(TraceGenerator)
+        generator.config = {"prompt_instruction": "new", "sampling": {
+            "seed": 1011, "high_entropy_fraction": .2, "min_candidate_probability": .05}}
+        generator.prepared_instruction = "original"
+        generator.manifest = {"pilot": [{"row_index": 0, "split": "train", "order": 1}]}
+        generator.train = [{"question": "Q", "answer": "#### 3"}]
+        generator.first_prompt_ids = [10]
+        generator.allowed = set()
+        generator.model = generator.greedy = None
+
+        def template(messages, *, tokenize, add_generation_prompt):
+            prompt = messages[0]["content"]
+            return ([10] if prompt.endswith("original") else [20]) if tokenize else prompt
+
+        generator.tokenizer = SimpleNamespace(apply_chat_template=template, encode=lambda text, **kw: [20])
+        with patch("src.traces.reference_trace", return_value=({"boundary": None}, [])) as generate:
+            trace = generator.trace_question(1, stage="pilot", limit=2)
+            self.assertEqual(generate.call_args.args[2], [20])
+            self.assertEqual(trace["prompt"], "Q\n\nnew")
+            generator.first_prompt_ids = [999]
+            with self.assertRaisesRegex(ValueError, "Original prompt IDs"):
+                generator.trace_question(1, stage="pilot", limit=2)
+
     def test_token_categories(self):
         for token, category in [(" First", "word"), (" 12", "number"), ("+", "operator"),
                                 (r"\times", "operator"), (" ", "format_other"), (".", "format_other")]:

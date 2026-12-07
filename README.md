@@ -54,7 +54,25 @@ Each question contributes up to two positions drawn uniformly without replacemen
 
 Read `pilot_summary.json` for per-question and pooled parsing, truncation, coverage and rollout throughput. Throughput divides effective new token counts, including EOS, by time spent on A/B batches, including sampling and parsing. `context_benchmark.json` checks the forced-token vectors from decoder block index 13 against hidden-state index 14 and times five additional two-candidate forwards after warm-up on the first selected prefix. The absolute time is specific to that prefix and GPU. Raw records are in `traces.jsonl`, `sites.parquet` and `rollouts.jsonl`.
 
-After deciding whether to use the optional distance based on layer verification and cost, run `python -m src.analysis --pilot-dir <pilot-results-directory> --use-d-ctx yes` (or `no`) on a Slurm compute node. The command records the decision before reading answer distributions. It splits each branch by original repeat IDs 1–4 and 5–8. A site contributes to the Pearson correlation if both halves have at least two valid answers in each branch. A null correlation denotes too few paired sites or a constant half.
+### Retest the answer format on the same questions
+
+The first A100 pilot verified layer 14 and measured a median extraction time of 22.9 ms per A/B pair at one prefix. The study enabled `use_d_ctx` before inspecting pilot fork effects. New selected sites store `distance_ctx_ab` alongside the primary embedding distance.
+
+From the Rusty login node, supply the job ID of the completed 20-question pilot. If that pilot was resumed, use the ID of its original results directory.
+
+```bash
+export HW_ROOT=/mnt/ceph/users/jlei1/1011-finalpj
+printf 'Original 20-question pilot job ID: '
+read -r FIRST_PILOT_ID
+sbatch --account=ccn --partition=gpu --qos=gen --constraint='a100&rocky9' \
+  --gpus=1 --job-name=1011-format --output="$HW_ROOT/results/%j.log" \
+  "$HW_ROOT/repo/cluster/run.sbatch" pilot --prepared "$HW_ROOT/results/7633866" \
+  --compare-prompt-to "$HW_ROOT/results/$FIRST_PILOT_ID"
+```
+
+The retest uses `prompt_retest_instruction` and saves its effective prompt in its own protocol and trace files. It replays the original first prompt against the preparation record, checks the tokenization of the new prompt, and regenerates the reference trajectories. Each prompt can yield different eligible sites. In `prompt_comparison.json`, reference boundary coverage uses all 20 questions as its denominator. Validity and truncation use each run's actual number of rollouts. The log prints each pair of counts in original-to-retest order.
+
+For the split-half diagnostic, run `python -m src.analysis --pilot-dir <pilot-results-directory>` on a Slurm compute node from the repository root. The command reads the recorded study decision, then splits each branch by original repeat IDs 1–4 and 5–8. A site contributes to the Pearson correlation if both halves have at least two valid answers in each branch. A null correlation denotes too few paired sites or a constant half.
 
 ## Planned files
 
