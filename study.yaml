@@ -19,6 +19,7 @@ sampling:
   folds: 5
   high_entropy_fraction: 0.20
   min_candidate_probability: 0.05
+  pilot_sites_per_question: 2
   pilot_rollouts_per_branch: 8
 
 decoding:

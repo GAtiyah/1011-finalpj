@@ -1,4 +1,4 @@
-"""Run a one-question H100 smoke test against the saved preparation manifest."""
+"""Collect reference trajectories and select eligible fork positions."""
 
 import argparse
 import hashlib
@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import yaml
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
-from src.answers import parse_answer
+from src.answers import NUMBER, parse_answer
 from src.rollouts import sample_ab, stopped_row
 
 
@@ -29,7 +30,7 @@ def reasoning_length(tokenizer, ids, text, boundary):
     return 0
 
 
-def select_site(steps, eligible_id, fraction, threshold, rng):
+def select_sites(steps, eligible_id, fraction, threshold, rng, limit):
     count = math.ceil(len(steps) * fraction)
     top = sorted(steps, key=lambda step: (-step["entropy"], step["position"]))[:count]
     eligible = []
@@ -37,7 +38,7 @@ def select_site(steps, eligible_id, fraction, threshold, rng):
         a, b, _ = step["candidates"]
         if b["probability"] >= threshold and a["id"] in eligible_id and b["id"] in eligible_id:
             eligible.append(step)
-    return (rng.choice(eligible) if eligible else None), len(top), len(eligible)
+    return rng.sample(eligible, min(limit, len(eligible))), len(top), len(eligible)
 
 
 def reference_trace(model, tokenizer, prompt_ids, generation):
@@ -84,80 +85,118 @@ def reference_trace(model, tokenizer, prompt_ids, generation):
     }, steps
 
 
-@torch.inference_mode()
-def run_smoke(config, prepared, order):
-    manifest_bytes = (prepared / "splits.json").read_bytes()
-    manifest = json.loads(manifest_bytes)
-    env = json.loads((prepared / "environment.json").read_text())
-    sha = hashlib.sha256(manifest_bytes).hexdigest()
-    if sha != env["splits_sha256"] or env["model"] != config["model"] or env["dataset"] != config["dataset"]:
-        raise ValueError("The manifest or snapshots differ from the preparation job")
-    if not 1 <= order <= len(manifest["pilot"]):
-        raise ValueError("Requested pilot order is outside the manifest")
-    row = manifest["pilot"][order - 1]
-    if row["split"] != "train" or row["order"] != order:
-        raise ValueError("Unexpected pilot split or order in the manifest")
-    dataset = config["dataset"]
-    path = Path(dataset["snapshot_path"]) / dataset["data_files"]["train"]
-    example = load_dataset("parquet", data_files={"train": str(path)}, split="train")[row["row_index"]]
-    gold = parse_answer(example["answer"])["answer"]
-    if gold is None:
-        raise ValueError("Could not parse the GSM8K gold number")
-    snapshot = config["model"]["snapshot_path"]
-    tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(snapshot, local_files_only=True, dtype=torch.bfloat16)
-    model = model.eval().to("cuda")
-    messages = [{"role": "user", "content": example["question"] + "\n\n" + config["prompt_instruction"]}]
-    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    prompt_ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
-    if order == 1 and prompt_ids != env["smoke_test"]["input_ids"]:
-        raise ValueError("GPU prompt IDs differ from the CPU preparation job")
+def token_category(text):
+    text = text.strip()
+    if text.isalpha():
+        return "word"
+    if re.fullmatch(NUMBER, text):
+        return "number"
+    if text in {"+", "-", "−", "*", "×", "/", "÷", "=", r"\times", r"\div"}:
+        return "operator"
+    return "format_other"
 
-    decoding = config["decoding"]
-    def make_config(name):
-        return GenerationConfig(
-            bos_token_id=model.generation_config.bos_token_id, **decoding["common"], **decoding[name]
+
+class TraceGenerator:
+    def __init__(self, config, prepared):
+        manifest_bytes = (prepared / "splits.json").read_bytes()
+        self.manifest = json.loads(manifest_bytes)
+        env = json.loads((prepared / "environment.json").read_text())
+        self.sha = hashlib.sha256(manifest_bytes).hexdigest()
+        if self.sha != env["splits_sha256"] or env["model"] != config["model"] or env["dataset"] != config["dataset"]:
+            raise ValueError("The manifest or snapshots differ from the preparation job")
+        self.config = config
+        self.first_prompt_ids = env["smoke_test"]["input_ids"]
+        dataset = config["dataset"]
+        path = Path(dataset["snapshot_path"]) / dataset["data_files"]["train"]
+        self.train = load_dataset("parquet", data_files={"train": str(path)}, split="train")
+        snapshot = config["model"]["snapshot_path"]
+        self.tokenizer = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            snapshot, local_files_only=True, dtype=torch.bfloat16
+        ).eval().to("cuda")
+        self.allowed = set(self.tokenizer.get_vocab().values()) - set(self.tokenizer.all_special_ids)
+        common = dict(config["decoding"]["common"], bos_token_id=self.model.generation_config.bos_token_id)
+        self.greedy = GenerationConfig(**common, **config["decoding"]["reference"])
+        self.sampling = GenerationConfig(**common, **config["decoding"]["rollout"])
+
+    @torch.inference_mode()
+    def trace_question(self, order, *, stage, limit):
+        if not 1 <= order <= len(self.manifest["pilot"]):
+            raise ValueError("Requested pilot order is outside the manifest")
+        row = self.manifest["pilot"][order - 1]
+        if row["split"] != "train" or row["order"] != order:
+            raise ValueError("Unexpected pilot split or order in the manifest")
+        example = self.train[row["row_index"]]
+        gold = parse_answer(example["answer"])["answer"]
+        if gold is None:
+            raise ValueError("Could not parse the GSM8K gold number")
+        content = example["question"] + "\n\n" + self.config["prompt_instruction"]
+        messages = [{"role": "user", "content": content}]
+        prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+        if order == 1 and ids != self.first_prompt_ids:
+            raise ValueError("GPU prompt IDs differ from the CPU preparation job")
+        reference, steps = reference_trace(self.model, self.tokenizer, ids, self.greedy)
+        settings = self.config["sampling"]
+        rng = random.Random(f"{settings['seed']}:train:{row['row_index']}:{stage}-site")
+        sites, n_high, n_eligible = select_sites(
+            steps, self.allowed, settings["high_entropy_fraction"], settings["min_candidate_probability"],
+            rng, limit,
+        )
+        for site in sites:
+            self.describe_site(site, ids, reference)
+        status = "selected" if sites else "no_eligible_site"
+        if reference["boundary"] is None:
+            status = "missing_answer_boundary"
+        return {
+            "pilot_question": row, "question": example["question"], "gold": gold, "status": status,
+            "prompt": prompt, "input_ids": ids, "reference": reference,
+            "n_high_entropy": n_high, "n_eligible": n_eligible, "sites": sites,
+        }
+
+    def describe_site(self, site, ids, reference):
+        prefix = ids + reference["reference_ids"][:site["position"] - 1]
+        tensor = torch.tensor([prefix], device=self.model.device)
+        replay = self.model(tensor, logits_to_keep=1, use_cache=False).logits[0, -1].float()
+        a, b, c = site["candidates"]
+        for candidate in site["candidates"]:
+            candidate["category"] = token_category(candidate["text"])
+        vectors = self.model.get_input_embeddings().weight
+        site.update({
+            "prefix_ids": prefix, "replay_argmax": replay.argmax().item(),
+            "replay_logit_gap_ab": (replay[a["id"]] - replay[b["id"]]).item(),
+            "relative_position": site["position"] / reference["reasoning_length"],
+            "probability_mass": a["probability"] + b["probability"],
+            "log_probability_ratio": math.log(b["probability"] / a["probability"]),
+            "distance_ab": 1 - F.cosine_similarity(vectors[a["id"]].float(), vectors[b["id"]].float(), dim=0).item(),
+            "pair_category": a["category"] if a["category"] == b["category"] else "mixed",
+            "c_eligible": c["id"] in self.allowed and c["probability"] >= self.config["sampling"]["min_candidate_probability"],
+        })
+
+    @torch.inference_mode()
+    def rollouts(self, trace, site):
+        settings = self.config["sampling"]
+        return sample_ab(
+            self.model, self.tokenizer, trace["input_ids"], trace["reference"]["reference_ids"],
+            site, self.sampling, settings["pilot_rollouts_per_branch"], settings["seed"],
+            "train", trace["pilot_question"]["row_index"], trace["gold"],
         )
 
-    greedy, sampling = make_config("reference"), make_config("rollout")
-    reference, steps = reference_trace(model, tokenizer, prompt_ids, greedy)
-    settings = config["sampling"]
-    seed = settings["seed"]
-    rng = random.Random(f"{seed}:train:{row['row_index']}:smoke-site")
-    allowed = set(tokenizer.get_vocab().values()) - set(tokenizer.all_special_ids)
-    threshold = settings["min_candidate_probability"]
-    site, n_high, n_eligible = select_site(steps, allowed, settings["high_entropy_fraction"], threshold, rng)
-    report = {
-        "pilot_question": row, "question": example["question"], "gold": gold,
-        "splits_sha256": sha, "snapshot": config["model"], "tokenizer_revision": config["model"]["revision"],
-        "gpu": torch.cuda.get_device_name(), "dtype": str(model.dtype),
-        "prompt": prompt, "input_ids": prompt_ids, "reference": reference,
-        "generation": {"reference": greedy.to_dict(), "rollout": sampling.to_dict()},
-        "n_high_entropy": n_high, "n_eligible": n_eligible, "site": site, "rollouts": [],
-    }
-    if site is None:
-        report["status"] = "missing_answer_boundary" if reference["boundary"] is None else "no_eligible_site"
-        return report
-    pos = site["position"] - 1
-    prefix = prompt_ids + reference["reference_ids"][:pos]
-    tensor = torch.tensor([prefix], device=model.device)
-    replay = model(tensor, logits_to_keep=1, use_cache=False).logits[0, -1].float()
-    a, b, c = site["candidates"]
-    vectors = model.get_input_embeddings().weight
-    site.update({
-        "prefix_ids": prefix, "replay_argmax": replay.argmax().item(),
-        "replay_logit_gap_ab": (replay[a["id"]] - replay[b["id"]]).item(),
-        "relative_position": site["position"] / reference["reasoning_length"],
-        "probability_mass": a["probability"] + b["probability"],
-        "log_probability_ratio": math.log(b["probability"] / a["probability"]),
-        "distance_ab": 1 - F.cosine_similarity(vectors[a["id"]].float(), vectors[b["id"]].float(), dim=0).item(),
-        "c_eligible": c["id"] in allowed and c["probability"] >= threshold,
+
+def run_smoke(config, prepared, order):
+    generator = TraceGenerator(config, prepared)
+    report = generator.trace_question(order, stage="smoke", limit=1)
+    sites = report.pop("sites")
+    site = sites[0] if sites else None
+    report.update({
+        "site": site, "rollouts": generator.rollouts(report, site) if site else [],
+        "splits_sha256": generator.sha, "snapshot": config["model"],
+        "tokenizer_revision": config["model"]["revision"],
+        "gpu": torch.cuda.get_device_name(), "dtype": str(generator.model.dtype),
+        "generation": {"reference": generator.greedy.to_dict(), "rollout": generator.sampling.to_dict()},
     })
-    report["rollouts"] = sample_ab(
-        model, tokenizer, prompt_ids, reference["reference_ids"], site, sampling,
-        settings["pilot_rollouts_per_branch"], seed, "train", row["row_index"], gold,
-    )
-    report["status"] = "sampled"
+    if site:
+        report["status"] = "sampled"
     return report
 
 

@@ -39,6 +39,23 @@ The job runs protocol tests, verifies the split manifest against the preparation
 
 The log gives mismatch and termination counts. The JSON retains the prefix IDs, candidate IDs and probabilities, both generation configs and the effective new IDs through each row’s first EOS. Keep these diagnostic runs separate from pilot and formal sampling.
 
+### Run the 20-question pilot
+
+The A100 smoke run completed on training row 5950. To use the same GPU type, submit from the Rusty login node:
+
+```bash
+export HW_ROOT=/mnt/ceph/users/jlei1/1011-finalpj
+sbatch --account=ccn --partition=gpu --qos=gen --constraint='a100&rocky9' \
+  --gpus=1 --job-name=1011-pilot --output="$HW_ROOT/results/%j.log" \
+  "$HW_ROOT/repo/cluster/run.sbatch" pilot --prepared "$HW_ROOT/results/7633866"
+```
+
+Each question contributes up to two positions drawn uniformly without replacement from its eligible positions. A and B get eight continuations each. C eligibility is recorded from the original logits. The pilot draws its own positions and saves each full A/B batch in `checkpoints/`. To resume an interrupted job, append `--resume-dir "$HW_ROOT/results/<original-pilot-job-id>"` to the same submission. The resumed job writes its log under its new job ID and completes the original results directory.
+
+Read `pilot_summary.json` for per-question and pooled parsing, truncation, coverage and rollout throughput. Throughput divides effective new token counts, including EOS, by time spent on A/B batches, including sampling and parsing. `context_benchmark.json` checks the forced-token vectors from decoder block index 13 against hidden-state index 14 and times five additional two-candidate forwards after warm-up on the first selected prefix. The absolute time is specific to that prefix and GPU. Raw records are in `traces.jsonl`, `sites.parquet` and `rollouts.jsonl`.
+
+After deciding whether to use the optional distance based on layer verification and cost, run `python -m src.analysis --pilot-dir <pilot-results-directory> --use-d-ctx yes` (or `no`) on a Slurm compute node. The command records the decision before reading answer distributions. It splits each branch by original repeat IDs 1–4 and 5–8. A site contributes to the Pearson correlation if both halves have at least two valid answers in each branch. A null correlation denotes too few paired sites or a constant half.
+
 ## Planned files
 
 | File | Responsibility |

@@ -44,8 +44,13 @@ if [[ "${1:-}" == smoke ]]; then
     python -m unittest discover -s tests -p test_protocol.py -v
     exec srun python -u -m src.traces "$@"
 fi
+if [[ "${1:-}" == pilot ]]; then
+    shift
+    python -m unittest discover -s tests -p test_protocol.py -v
+    exec srun python -u -m src.pilot "$@"
+fi
 if (( $# == 0 )); then
-    echo "Usage: sbatch cluster/run.sbatch prepare | smoke --prepared DIR | COMMAND [ARG ...]" >&2
+    echo "Usage: sbatch cluster/run.sbatch prepare | {smoke,pilot} --prepared DIR | COMMAND [ARG ...]" >&2
     exit 2
 fi
 exec srun "$@"
