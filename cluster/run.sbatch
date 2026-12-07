@@ -39,8 +39,13 @@ if [[ "${1:-}" == prepare ]]; then
     python -m pip freeze > "$RUN_DIR/packages.txt"
     exec srun python -u src/prepare.py --output-dir "$RUN_DIR"
 fi
+if [[ "${1:-}" == smoke ]]; then
+    shift
+    python -m unittest discover -s tests -p test_protocol.py -v
+    exec srun python -u -m src.traces "$@"
+fi
 if (( $# == 0 )); then
-    echo "Usage: sbatch cluster/run.sbatch prepare | COMMAND [ARG ...]" >&2
+    echo "Usage: sbatch cluster/run.sbatch prepare | smoke --prepared DIR | COMMAND [ARG ...]" >&2
     exit 2
 fi
 exec srun "$@"

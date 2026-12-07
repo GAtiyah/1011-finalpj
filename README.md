@@ -24,6 +24,21 @@ The job checks both Parquet splits and the two Qwen EOS IDs, then runs one CPU f
 - `environment.json` records snapshot paths, software versions, the rendered training prompt and its input IDs, and the SHA-256 digest of the split manifest.
 - `packages.txt` records the installed Python packages.
 
+### Run a one-question branch check
+
+Rusty preparation job `7633866` reported a successful CPU forward pass on training row `5950` and a `splits.json` SHA-256 of `dff1275900136ae62359e1f5c6f56f6c951723c0260ccdebd8b9a2adf4e6759e`. From the Rusty login node, submit:
+
+```bash
+export HW_ROOT=/mnt/ceph/users/jlei1/1011-finalpj
+sbatch --account=ccn --partition=gpu --qos=gen --constraint='h100&rocky9' \
+  --gpus=1 --output="$HW_ROOT/results/%j.log" "$HW_ROOT/repo/cluster/run.sbatch" \
+  smoke --prepared "$HW_ROOT/results/7633866"
+```
+
+The job runs protocol tests, verifies the split manifest against the preparation record, and reuses the first pilot prompt. It checks greedy token IDs against the raw logits at every decoding step. At one randomly drawn eligible position, it replays the prefix independently and samples eight continuations each for A and B. With no eligible position or no parseable boundary, it records the reason in `results/<job-id>/smoke.json`. The optional `--pilot-order N` selects another pilot question in manifest order.
+
+The log gives mismatch and termination counts. The JSON retains the prefix IDs, candidate IDs and probabilities, both generation configs and the effective new IDs through each row’s first EOS. Keep these diagnostic runs separate from pilot and formal sampling.
+
 ## Planned files
 
 | File | Responsibility |
