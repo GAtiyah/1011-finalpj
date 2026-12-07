@@ -74,6 +74,12 @@ The retest uses `prompt_retest_instruction` and saves its effective prompt in it
 
 For the split-half diagnostic, run `python -m src.analysis --pilot-dir <pilot-results-directory>` on a Slurm compute node from the repository root. The command reads the recorded study decision, then splits each branch by original repeat IDs 1–4 and 5–8. A site contributes to the Pearson correlation if both halves have at least two valid answers in each branch. A null correlation denotes too few paired sites or a constant half.
 
+### Calibrate the three semantic labels
+
+From the Rusty login node, submit `cluster/run.sbatch calibration --pilot-dir "$HW_ROOT/results/$FIRST_PILOT_ID"` through `sbatch` in the CPU partition. The job reruns the split-half diagnostic with the range of influence estimates in each half, then exports one randomly chosen fork from each of up to eight distinct training questions. Sampling uses all selected sites from the original pilot, including sites with too few valid answers for the split-half diagnostic.
+
+Download `results/<calibration-job-id>/calibration/sheet.json` and fill in each empty `label` using one of the three Chinese labels defined at the top. The prefix ends immediately before the fork. Candidate strings preserve leading spaces and JSON escapes such as `\n`. The private mapping stays on Rusty in `calibration/private_key.json`.
+
 ## Planned files
 
 | File | Responsibility |

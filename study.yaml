@@ -39,6 +39,7 @@ decoding:
     top_p: 1.0
     top_k: 0
 
+# Selected for the formal experiment after the two 20-question pilot runs.
 prompt_instruction: "Show brief calculations. End your response with a separate line in the format #### <number>."
 prompt_retest_instruction: >-
   Show brief calculations. Then start a new line. On that final line, write exactly

@@ -48,6 +48,8 @@ def split_half(rows):
     if len(set(first)) > 1 and len(set(second)) > 1:
         correlation = statistics.correlation(first, second)
     return {"sampled_sites": len(groups), "paired_usable_sites": len(first),
+            "first_half_I_range": [min(first), max(first)] if first else None,
+            "second_half_I_range": [min(second), max(second)] if second else None,
             "pearson_across_sites": correlation}
 
 

@@ -9,6 +9,7 @@ import torch
 
 from src.answers import parse_answer
 from src.analysis import fork_influence, split_half
+from src.annotation import calibration_items
 from src.pilot import checkpoint, compare_prompt_quality, quality_summary
 from src.rollouts import sample_ab, stopped_row
 from src.traces import TraceGenerator, context_distance_ab, reasoning_length, select_sites, token_category
@@ -159,6 +160,12 @@ class PilotTests(unittest.TestCase):
                  "valid": True, "answer": "18" if pos == 2 and c == "B" else "12"}
                 for pos in (1, 2) for c in "AB" for i in range(1, 9)]
         self.assertAlmostEqual(split_half(rows)["pearson_across_sites"], 1.0)
+        flat_first = [dict(row, answer="12") if row["repeat"] <= 4 else row for row in rows]
+        diagnostic = split_half(flat_first)
+        self.assertIsNone(diagnostic["pearson_across_sites"])
+        self.assertEqual(diagnostic["paired_usable_sites"], 2)
+        self.assertEqual(diagnostic["first_half_I_range"], [0.0, 0.0])
+        self.assertEqual(diagnostic["second_half_I_range"], [0.0, 1.0])
         for row in rows:
             if row["position"] == 2 and row["candidate"] == "A" and row["repeat"] <= 3:
                 row.update(valid=False, answer=None)
@@ -179,3 +186,25 @@ class PilotTests(unittest.TestCase):
         self.assertEqual((summary["parse_rate"], summary["valid_rate"], summary["truncation_rate"]), (1, .5, .5))
         self.assertEqual(summary["rollout_tokens_per_second"], 6)
         self.assertEqual(summary["by_question"][1]["rollouts"], 0)
+
+    def test_pilot_calibration_masks_rank_and_cuts_before_fork(self):
+        traces = [{"pilot_question": {"row_index": i}, "question": f"Q{i}", "gold": "secret",
+                   "reference": {"reference_ids": [10, 11, 12]}, "input_ids": [99], "sites": [2, 3]}
+                  for i in range(10)]
+        choices = [{"rank": r, "id": j, "text": text, "probability": .1}
+                   for j, (r, text) in enumerate(zip("ABC", (" word", "\n", "third")))]
+        sites = [{"split": "train", "row_index": i, "position": p, "prefix_ids": [99, 10, 11][:p],
+                  "candidates": choices, "distance_ab": .9}
+                 for i in range(10) for p in (2, 3)]
+        tokenizer = SimpleNamespace(decode=lambda ids, **kw: ",".join(map(str, ids)))
+        sheet, key = calibration_items(traces, sites, tokenizer, 1011)
+        self.assertEqual(len({item["row_index"] for item in key}), 8)
+        self.assertEqual((sheet, key), calibration_items(traces, sites[::-1], tokenizer, 1011))
+        for item, mapping in zip(sheet, key):
+            self.assertEqual(set(item), {"blind_id", "question", "prefix", "candidate_1", "candidate_2", "label"})
+            self.assertEqual(item["label"], "")
+            self.assertEqual(item["blind_id"], mapping["blind_id"])
+            self.assertEqual(item["question"], f"Q{mapping['row_index']}")
+            self.assertEqual(item["prefix"], "10" if mapping["position"] == 2 else "10,11")
+            self.assertEqual([item["candidate_1"], item["candidate_2"]],
+                             [choices[j]["text"] for j in mapping["token_ids"]])
